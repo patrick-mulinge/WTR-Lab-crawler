@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 
 import requests
@@ -6473,24 +6474,58 @@ def parse_chapter_range(value: Optional[str], total: int) -> tuple[int, int]:
     return start, end
 
 
-def safe_filename(text: str, max_len: int = 150) -> str:
-    text = re.sub(r'[<>:"/\\|?*]', " ", text)
-    text = "".join(ch if ch.isprintable() and ord(ch) >= 32 else " " for ch in text)
-    text = re.sub(r"\s+", " ", text).strip(" .")
+def safe_filename(text: str, max_len: int = 100) -> str:
+    """
+    Telegram-safe file name stem: ASCII letters and digits only, words joined
+    by single underscores. Every symbol that can break an upload header or a
+    client's save step (; , : / \\ | ? * " ' % & # @ { } ~ $ emojis, accents,
+    CJK, hyphens, etc.) is removed or turned into an underscore. The full,
+    original title still travels in the caption, so nothing is lost.
+    """
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"['\u2019`]", "", text)          # don't -> dont
+    text = re.sub(r"[^A-Za-z0-9]+", "_", text)       # everything else -> _
+    text = re.sub(r"_+", "_", text).strip("_")
     if max_len > 0:
-        text = text[:max_len].rstrip(" .")
-    return text or "WTR-Lab Novel"
+        text = text[:max_len].rstrip("_")
+    return text or "WTR_Novel"
+
+
+EPUB_NAME_MAX = 100  # whole stem, including the chapter range
 
 
 def epub_stem(title: str, start: int, end: int) -> str:
     """
     Filename stem that always keeps the chapter range, even when the novel
-    title is long. Telegram's document name and the on-disk EPUB both use this.
+    title is long: <Title_Words>_c<start>-<end>. The range is the only place a
+    hyphen is used. Telegram's document name and the on-disk EPUB both use this.
     """
-    range_suffix = f" c{start}-{end}"
-    budget = max(40, 150 - len(range_suffix))
+    range_suffix = f"_c{int(start)}-{int(end)}"
+    budget = max(20, EPUB_NAME_MAX - len(range_suffix))
     base = safe_filename(title, max_len=budget)
     return f"{base}{range_suffix}"
+
+
+def telegram_epub_name(name: str) -> str:
+    """
+    Last line of defence before bot.send_document: whatever name arrives here,
+    the result is clean, ends with .epub, and keeps a trailing c<start>-<end>
+    range when there is one.
+    """
+    stem = str(name or "").strip()
+    if stem.lower().endswith(".epub"):
+        stem = stem[:-5]
+    match = re.search(r"[\s_]*c(\d+)-(\d+)\s*$", stem, re.I)
+    if match:
+        base = stem[: match.start()]
+        range_suffix = f"_c{int(match.group(1))}-{int(match.group(2))}"
+    else:
+        base = stem
+        range_suffix = ""
+    budget = max(20, EPUB_NAME_MAX - len(range_suffix))
+    return f"{safe_filename(base, max_len=budget)}{range_suffix}.epub"
+
 
 def extract_slug(source_url: str, current_url: str, soup: BeautifulSoup) -> str:
     """
@@ -8149,18 +8184,26 @@ def send_completed_files(
         )
     else:
         file_name = epub_path.name
+    file_name = telegram_epub_name(file_name)
 
     def send_one_document(path: Path, name: str, caption: str):
+        name = telegram_epub_name(name)
         for attempt in range(2):
             try:
                 with path.open("rb") as document:
-                    return bot.send_document(
+                    sent = bot.send_document(
                         chat_id,
                         document,
                         visible_file_name=name,
                         caption=caption[:1024],
                         timeout=300,
                     )
+                try:
+                    stored = getattr(getattr(sent, "document", None), "file_name", None)
+                    print(f"[EPUB SENT] asked={name!r} stored={stored!r}")
+                except Exception:
+                    pass
+                return sent
             except Exception as error:
                 print(f"[EPUB SEND {attempt + 1}/2 ERROR] {path.name}: {error}")
                 time.sleep(5)
