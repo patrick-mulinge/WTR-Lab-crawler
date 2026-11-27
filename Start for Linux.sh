@@ -183,11 +183,15 @@ ensure_coordinator_address() {
     if [[ "$is_coord" -eq 0 && -z "$nfs_ip" && -z "$db_url" ]]; then
       need=1; reason="coordinator address not set yet"
     fi
-    if [[ "$need" -eq 0 ]]; then
+    if [[ "$need" -eq 0 && "$IS_INTERACTIVE" -eq 0 ]]; then
       ok "Coordinator address: saved NFS/Postgres settings answer — nothing to change."
       return 0
     fi
-    warn "Coordinator address needed: $reason."
+    if [[ "$need" -eq 0 ]]; then
+      info "Coordinator address not recorded in .env yet — saving it once (future IP changes become one step)."
+    else
+      warn "Coordinator address needed: $reason."
+    fi
     if [[ "$IS_INTERACTIVE" -eq 1 ]]; then
       echo "Enter the coordinator's CURRENT addresses (Enter = default in brackets)."
       echo "  (or run: COORD_PRIVATE_IP=x.x.x.x COORD_PUBLIC_IP=y.y.y.y ./\"Start for Linux.sh\")"
@@ -197,6 +201,14 @@ ensure_coordinator_address() {
         is_ipv4 "$priv" && break
         warn "Not a valid IPv4 address."
       done
+      if [[ -z "$pub" ]]; then
+        while true; do
+          pub=""
+          prompt_or_env pub "Coordinator PUBLIC IP" "$COORD_PUBLIC_IP_DEFAULT"
+          is_ipv4 "$pub" && break
+          warn "Not a valid IPv4 address."
+        done
+      fi
     else
       priv="$COORD_PRIVATE_IP_DEFAULT"
       warn "Non-interactive: using default private IP $priv (set COORD_PRIVATE_IP to override)."
