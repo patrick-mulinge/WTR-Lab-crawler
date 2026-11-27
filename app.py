@@ -11884,6 +11884,13 @@ def log_db_versions() -> None:
         log.info("[DB] shared task DB disabled (DB_PASSWORD not set) - local SQLite queue")
     if CHAPTER_DATABASE_URL:
         checks.append(("chapter DB", chapter_db))
+        try:
+            _u = urllib.parse.urlsplit(CHAPTER_DATABASE_URL)
+            log.info("[DB] chapter DB target: %s:%s (coordinator address comes from "
+                     "COORD_PRIVATE_IP / COORD_PUBLIC_IP via Start for Linux.sh)",
+                     _u.hostname, _u.port or 5432)
+        except Exception:
+            pass
     else:
         log.info("[DB] chapter DB disabled (CHAPTER_DATABASE_URL not set) - chapters index in SQLite")
     for label, opener in checks:
@@ -11898,6 +11905,9 @@ def log_db_versions() -> None:
                 conn.close()
         except Exception as error:
             log.error("[DB] %s connection FAILED: %s: %s", label, type(error).__name__, error)
+            if label == "chapter DB":
+                log.error("[DB] If the coordinator's IP changed, re-run: COORD_PRIVATE_IP=<ip> "
+                          "COORD_PUBLIC_IP=<ip> ./\"Start for Linux.sh\"")
 
 
 def main():

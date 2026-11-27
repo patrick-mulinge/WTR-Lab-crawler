@@ -12,6 +12,13 @@
 # Later changes: edit .env or use the bot /set command — this script will
 # NOT re-prompt for values already set in .env.
 #
+# Coordinator address (NFS + chapter Postgres) — change it in ONE place:
+#   COORD_PRIVATE_IP=10.0.0.211 COORD_PUBLIC_IP=129.146.240.172 ./"Start for Linux.sh"
+# (PRIVATE_IP / PUBLIC_IP are accepted as aliases.) The values are saved in .env
+# and injected into NFS_SERVER_IP, the /etc/fstab NFS entry and the host part of
+# CHAPTER_DATABASE_URL. If you give nothing and the saved NFS/Postgres address
+# no longer answers, the script asks for them (Enter accepts the defaults below).
+#
 # After data/.setup_done exists: skip installs; only ensure services + start app.
 
 set -euo pipefail
@@ -28,6 +35,10 @@ DISPLAY_NUM=99
 VNC_PORT=5901
 NOVNC_PORT=6080
 GITHUB_ZIP_URL="${GITHUB_ZIP_URL:-https://github.com/patrick-mulinge/WTR-Lab-crawler/archive/refs/heads/linuxmultiworker.zip}"
+# Last-resort defaults offered at the prompt (Enter = accept). Not used when
+# COORD_PRIVATE_IP / COORD_PUBLIC_IP are given or already saved in .env.
+COORD_PRIVATE_IP_DEFAULT="${COORD_PRIVATE_IP_DEFAULT:-10.0.0.211}"
+COORD_PUBLIC_IP_DEFAULT="${COORD_PUBLIC_IP_DEFAULT:-129.146.240.172}"
 
 IS_INTERACTIVE=0
 ARCH="$(uname -m)"
@@ -75,19 +86,176 @@ dotenv_get() {
 
 
 dotenv_set() {
+  # Values go through ENVIRON, not sed, so passwords/URLs containing & | \ are safe.
   local key="$1"
   local value="$2"
   local tmp
   tmp="$(mktemp)"
   touch "$ENV_FILE"
   if grep -qE "^${key}=" "$ENV_FILE" 2>/dev/null; then
-    sed -E "s|^${key}=.*|${key}=${value}|" "$ENV_FILE" >"$tmp"
+    K="$key" V="$value" awk '
+      index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
+      { print }' "$ENV_FILE" >"$tmp"
     mv "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
   else
     echo "${key}=${value}" >>"$ENV_FILE"
     rm -f "$tmp"
   fi
 }
+
+
+# ---------------------------------------------------------------------------
+# Coordinator address helpers   (BEGIN COORD HELPERS)
+# ---------------------------------------------------------------------------
+is_ipv4() {
+  local o
+  [[ "${1-}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for o in "${BASH_REMATCH[@]:1}"; do
+    (( 10#$o <= 255 )) || return 1
+  done
+  return 0
+}
+
+# tcp_open HOST PORT -> 0 if something answers within 4s
+tcp_open() {
+  timeout 4 bash -c 'exec 3<>/dev/tcp/$0/$1' "$1" "$2" >/dev/null 2>&1
+}
+
+URL_RE='^([A-Za-z][A-Za-z0-9+.-]*://)(.*@)?([^@/:?#]+)(:[0-9]+)?([/?#].*)?$'
+
+url_host() {
+  if [[ "${1-}" =~ $URL_RE ]]; then printf '%s' "${BASH_REMATCH[3]}"; fi
+  return 0
+}
+
+url_port() {
+  local p=""
+  if [[ "${1-}" =~ $URL_RE ]]; then p="${BASH_REMATCH[4]#:}"; fi
+  printf '%s' "${p:-5432}"
+  return 0
+}
+
+# url_with_host URL NEWHOST -> URL with only the host swapped (user/pass/port/db kept)
+url_with_host() {
+  if [[ "${1-}" =~ $URL_RE ]]; then
+    printf '%s%s%s%s%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$2" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+  else
+    printf '%s' "${1-}"
+  fi
+  return 0
+}
+
+# Set COORD_PRIVATE_IP / COORD_PUBLIC_IP once; everything else is derived:
+#   NFS_SERVER_IP            <- private IP
+#   CHAPTER_DATABASE_URL host <- private IP, or public IP when the private one is
+#                               not reachable from this machine (worker outside the VCN)
+ensure_coordinator_address() {
+  local sid is_coord=0 priv pub db_key db_url h p need=0 reason="" nfs_ip choice="" explicit=0
+
+  sid="$(dotenv_get SERVER_IDn)"
+  [[ -n "$sid" ]] || sid="$(dotenv_get SERVER_ID)"
+  case "${sid,,}" in s4|coord|coordinator) is_coord=1 ;; esac
+
+  # 1) env vars win, then what is saved in .env
+  priv="${COORD_PRIVATE_IP-}"; [[ -n "$priv" ]] || priv="${PRIVATE_IP-}"
+  pub="${COORD_PUBLIC_IP-}";   [[ -n "$pub"  ]] || pub="${PUBLIC_IP-}"
+  [[ -n "$priv$pub" ]] && explicit=1
+  [[ -n "$priv" ]] || priv="$(dotenv_get COORD_PRIVATE_IP)"
+  [[ -n "$pub"  ]] || pub="$(dotenv_get COORD_PUBLIC_IP)"
+  if [[ -n "$priv" ]] && ! is_ipv4 "$priv"; then warn "Ignoring invalid private IP '$priv'"; priv=""; fi
+  if [[ -n "$pub"  ]] && ! is_ipv4 "$pub";  then warn "Ignoring invalid public IP '$pub'";  pub="";  fi
+
+  # first Postgres URL found (CHAPTER_DATABASE_URL is the one app.py prefers)
+  db_key="CHAPTER_DATABASE_URL"; db_url="$(dotenv_get CHAPTER_DATABASE_URL)"
+  if [[ -z "$db_url" ]]; then db_key="DATABASE_URL"; db_url="$(dotenv_get DATABASE_URL)"; fi
+  h="$(url_host "$db_url")"; p="$(url_port "$db_url")"
+
+  # 2) nothing given: only bother the user when the saved settings are dead
+  if [[ -z "$priv" ]]; then
+    nfs_ip="$(dotenv_get NFS_SERVER_IP)"
+    if [[ "$is_coord" -eq 0 && -n "$nfs_ip" ]] && ! tcp_open "$nfs_ip" 2049; then
+      need=1; reason="NFS server $nfs_ip:2049 does not answer"
+    fi
+    if [[ -n "$db_url" ]] && is_ipv4 "$h" && ! tcp_open "$h" "$p"; then
+      need=1; reason="Postgres $h:$p does not answer"
+    fi
+    if [[ "$is_coord" -eq 0 && -z "$nfs_ip" && -z "$db_url" ]]; then
+      need=1; reason="coordinator address not set yet"
+    fi
+    if [[ "$need" -eq 0 ]]; then
+      ok "Coordinator address: saved NFS/Postgres settings answer — nothing to change."
+      return 0
+    fi
+    warn "Coordinator address needed: $reason."
+    if [[ "$IS_INTERACTIVE" -eq 1 ]]; then
+      echo "Enter the coordinator's CURRENT addresses (Enter = default in brackets)."
+      echo "  (or run: COORD_PRIVATE_IP=x.x.x.x COORD_PUBLIC_IP=y.y.y.y ./\"Start for Linux.sh\")"
+      while true; do
+        priv=""
+        prompt_or_env priv "Coordinator PRIVATE IP (VCN)" "$COORD_PRIVATE_IP_DEFAULT"
+        is_ipv4 "$priv" && break
+        warn "Not a valid IPv4 address."
+      done
+    else
+      priv="$COORD_PRIVATE_IP_DEFAULT"
+      warn "Non-interactive: using default private IP $priv (set COORD_PRIVATE_IP to override)."
+    fi
+  fi
+
+  # 3) pick the Postgres host this machine can actually reach
+  choice="$priv"
+  if [[ -n "$db_url" ]] && is_ipv4 "$h"; then
+    if tcp_open "$priv" "$p"; then
+      choice="$priv"
+    elif [[ "$is_coord" -eq 1 ]] && tcp_open 127.0.0.1 "$p"; then
+      choice="127.0.0.1"
+      info "Coordinator: Postgres answers on 127.0.0.1:$p only."
+    else
+      warn "Cannot reach Postgres at private $priv:$p from this machine."
+      if [[ -z "$pub" && "$IS_INTERACTIVE" -eq 1 ]]; then
+        while true; do
+          pub=""
+          prompt_or_env pub "Coordinator PUBLIC IP (worker outside the VCN)" "$COORD_PUBLIC_IP_DEFAULT"
+          is_ipv4 "$pub" && break
+          warn "Not a valid IPv4 address."
+        done
+      fi
+      if [[ -n "$pub" ]] && tcp_open "$pub" "$p"; then
+        choice="$pub"
+        ok "Using public IP $pub for Postgres."
+      else
+        warn "Public IP didn't answer either — keeping private $priv. Check Postgres listen_addresses,"
+        warn "pg_hba.conf, the VM firewall and the OCI security list for port $p."
+      fi
+    fi
+  fi
+
+  # 4) inject
+  dotenv_set COORD_PRIVATE_IP "$priv"
+  [[ -z "$pub" ]] || dotenv_set COORD_PUBLIC_IP "$pub"
+  if [[ "$(dotenv_get NFS_SERVER_IP)" != "$priv" ]]; then
+    dotenv_set NFS_SERVER_IP "$priv"
+    ok "NFS_SERVER_IP -> $priv"
+  fi
+  local key cur ch new
+  for key in CHAPTER_DATABASE_URL DATABASE_URL; do
+    cur="$(dotenv_get "$key")"
+    [[ -n "$cur" ]] || continue
+    ch="$(url_host "$cur")"
+    if is_ipv4 "$ch"; then
+      if [[ "$ch" != "$choice" ]]; then
+        new="$(url_with_host "$cur" "$choice")"
+        dotenv_set "$key" "$new"
+        ok "$key host $ch -> $choice"
+      fi
+    else
+      info "$key uses hostname '$ch' — left unchanged."
+    fi
+  done
+  ok "Coordinator private=$priv public=${pub:-unset} (saved in .env)"
+}
+# (END COORD HELPERS)
 
 
 project_ok() { [[ -f "$APP_FILE" && -f "$REQ_FILE" ]]; }
@@ -266,21 +434,14 @@ ensure_env_first() {
     if [[ -n "$db_url" ]]; then dotenv_set CHAPTER_DATABASE_URL "$db_url"; fi
   else
     ok "CHAPTER_DATABASE_URL already set (not re-prompting)."
-
-  # NFS defaults for multi-worker
-  nfs_ip="$(dotenv_get NFS_SERVER_IP)"
-  if [[ -z "$nfs_ip" ]]; then
-    echo "NFS_SERVER_IP — private IP of coordinator that exports the library (default 10.0.0.211)."
-    prompt_or_env nfs_ip "NFS_SERVER_IP" "10.0.0.211"
-    dotenv_set NFS_SERVER_IP "${nfs_ip:-10.0.0.211}"
-  else
-    ok "NFS_SERVER_IP already set: $nfs_ip"
   fi
+
+  # NFS export range. The coordinator address itself (NFS_SERVER_IP and the
+  # Postgres host) is handled by ensure_coordinator_address.
   nfs_cidr="$(dotenv_get NFS_EXPORT_CIDR)"
   if [[ -z "$nfs_cidr" ]]; then
     prompt_or_env nfs_cidr "NFS_EXPORT_CIDR (VCN)" "10.0.0.0/16"
     dotenv_set NFS_EXPORT_CIDR "${nfs_cidr:-10.0.0.0/16}"
-  fi
   fi
 
   qp="$(dotenv_get QUEUE_POOL)"
@@ -597,6 +758,62 @@ start_xvfb_if_needed() {
 # NFS: s4 exports library; other servers mount it
 # Defaults (override in .env): NFS_SERVER_IP, NFS_EXPORT_CIDR, NFS_LIBRARY_PATH
 # ---------------------------------------------------------------------------
+# Worker side: a mount (or fstab line) that still points at the coordinator's OLD
+# address would otherwise be reported as "already mounted" and never fixed.
+fix_stale_nfs() {
+  local lib="$1" ip="$2" src want tmp
+  want="$ip:$lib"
+  # findmnt only reads /proc, so it cannot hang on a dead NFS server.
+  src="$(findmnt -rn -o SOURCE -M "$lib" 2>/dev/null | head -1 || true)"
+  if [[ -n "$src" && "$src" != "$want" ]]; then
+    warn "NFS at $lib is mounted from $src, expected $want — detaching the old mount."
+    sudo umount -f -l "$lib" 2>/dev/null || sudo umount -l "$lib" 2>/dev/null || true
+  fi
+  if [[ -f /etc/fstab ]] && awk -v m="$lib" -v w="$want" \
+      '$1 !~ /^#/ && $2 == m && $3 ~ /^nfs/ && $1 != w { f = 1 } END { exit f ? 0 : 1 }' /etc/fstab; then
+    tmp="$(mktemp)"
+    awk -v m="$lib" -v w="$want" \
+      '!($1 !~ /^#/ && $2 == m && $3 ~ /^nfs/ && $1 != w) { print }' /etc/fstab >"$tmp"
+    if [[ -s "$tmp" ]]; then
+      sudo cp /etc/fstab /etc/fstab.wtr.bak 2>/dev/null || true
+      sudo cp "$tmp" /etc/fstab && ok "Removed old NFS entry for $lib from /etc/fstab (backup: /etc/fstab.wtr.bak)"
+    fi
+    rm -f "$tmp"
+  fi
+}
+
+
+# Coordinator side: warn-only checks (never edits Postgres or the firewall).
+check_coordinator_services() {
+  local priv port la
+  priv="$(dotenv_get COORD_PRIVATE_IP)"
+  [[ -n "$priv" ]] || return 0
+  port="$(url_port "$(dotenv_get CHAPTER_DATABASE_URL)")"
+  if command -v psql >/dev/null 2>&1 && sudo -n -u postgres true 2>/dev/null; then
+    la="$(sudo -n -u postgres psql -tAc 'SHOW listen_addresses' 2>/dev/null | head -1 || true)"
+    if [[ -n "$la" ]]; then
+      if [[ "$la" == "*" || "$la" == *"0.0.0.0"* || "$la" == *"$priv"* ]]; then
+        ok "Postgres listen_addresses='$la' covers $priv"
+      else
+        warn "Postgres listen_addresses='$la' does NOT include $priv — workers cannot connect."
+        warn "  Fix: set listen_addresses = '*' (or '$priv') in postgresql.conf, then restart Postgres."
+      fi
+    fi
+  fi
+  if tcp_open "$priv" "$port"; then
+    ok "Postgres answers on $priv:$port"
+  else
+    warn "Nothing answers on $priv:$port (Postgres down, wrong listen_addresses, or firewall)."
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && sudo -n firewall-cmd --state >/dev/null 2>&1; then
+    if ! sudo -n firewall-cmd --list-all 2>/dev/null | grep -qE "postgresql|${port}/tcp"; then
+      warn "firewalld has no rule for Postgres. Run: sudo firewall-cmd --permanent --add-service=postgresql && sudo firewall-cmd --reload"
+    fi
+  fi
+  warn "Also confirm pg_hba.conf allows the VCN range, and the OCI security list allows 5432 and 2049 from it."
+}
+
+
 ensure_nfs() {
   local sid lib ip cidr
   sid="$(dotenv_get SERVER_IDn)"
@@ -604,9 +821,15 @@ ensure_nfs() {
   lib="$(dotenv_get NFS_LIBRARY_PATH)"
   [[ -n "$lib" ]] || lib="${HOME}/data/library"
   ip="$(dotenv_get NFS_SERVER_IP)"
-  [[ -n "$ip" ]] || ip="10.0.0.211"
+  [[ -n "$ip" ]] || ip="$(dotenv_get COORD_PRIVATE_IP)"
+  [[ -n "$ip" ]] || ip="$COORD_PRIVATE_IP_DEFAULT"
   cidr="$(dotenv_get NFS_EXPORT_CIDR)"
   [[ -n "$cidr" ]] || cidr="10.0.0.0/16"
+
+  # Must run before anything touches $lib: stat/ls on a dead NFS mount can hang.
+  if ! [[ "${sid,,}" == "s4" || "${sid,,}" == "coord" || "${sid,,}" == "coordinator" ]]; then
+    fix_stale_nfs "$lib" "$ip"
+  fi
 
   info "Checking NFS library at $lib (SERVER_IDn=${sid:-unset})..."
   mkdir -p "$(dirname "$lib")" 2>/dev/null || sudo mkdir -p "$(dirname "$lib")"
@@ -643,15 +866,17 @@ ensure_nfs() {
       sudo firewall-cmd --reload 2>/dev/null || true
     fi
     ok "NFS export ready: $lib"
+    check_coordinator_services
   else
     info "NFS client mode (SERVER_IDn=${sid:-worker}) mount $ip:$lib → $lib"
-    if mountpoint -q "$lib" 2>/dev/null; then
+    if timeout 10 mountpoint -q "$lib" 2>/dev/null; then
       ok "NFS already mounted at $lib"
     else
+      tcp_open "$ip" 2049 || warn "Cannot reach $ip:2049 — wrong COORD_PRIVATE_IP, NFS server down, or OCI security list/firewall blocks 2049."
       if timeout 30 sudo mount -t nfs4 -o vers=4,timeo=30,retrans=2 "$ip:$lib" "$lib" 2>/dev/null; then
         ok "Mounted NFS $ip:$lib"
       else
-        warn "NFS mount failed ($ip:$lib). Check export, firewall, NFS_SERVER_IP in .env"
+        warn "NFS mount failed ($ip:$lib). Check export, firewall, and COORD_PRIVATE_IP / NFS_SERVER_IP in .env"
       fi
     fi
     if ! grep -qF "$ip:$lib" /etc/fstab 2>/dev/null; then
@@ -761,6 +986,7 @@ ensure_basic_tools
 ensure_project
 ensure_data_dir
 ensure_env_first
+ensure_coordinator_address
 
 if ! test_setup_done; then
   info "First-time setup..."
