@@ -195,6 +195,19 @@ if not BOT_TOKEN:
         "belongs to the other bot on this host) from @BotFather."
     )
 
+
+FINAL_BOT_USERNAME = (os.environ.get("FINAL_BOT_USERNAME") or "final_lightnovel_bot").strip().lstrip("@")
+PATIOR_BOT_USERNAME = (os.environ.get("PATIOR_BOT_USERNAME") or "patior_bot").strip().lstrip("@")
+FINAL_BOT_TOKEN = (
+    os.environ.get("FINAL_BOT_TOKEN")
+    or os.environ.get("BOT_TOKEN")
+    or ""
+).strip()
+HANDOFF_GROUP = (os.environ.get("HANDOFF_GROUP") or "@patiorjunrick1").strip() or "@patiorjunrick1"
+if FINAL_BOT_TOKEN and FINAL_BOT_TOKEN == BOT_TOKEN:
+    FINAL_BOT_TOKEN = ""
+
+
 def parse_id_list(raw: str) -> set[int]:
     """Accept '123', '123,456', '123, 456', '123 456' style lists."""
     if not raw or not str(raw).strip():
@@ -317,10 +330,14 @@ def _env_minutes(name: str, default: int) -> int:
 HEADLESS = _env_flag("HEADLESS", "0")
 
 # Multi-worker shared task DB (Northflank). Password only from .env.
-DB_HOST = "primary.final-lightnovel-bot-task-queue--87srfx6hrv5l.addon.code.run"
-DB_PORT = 29301
-DB_NAME = "_4f9e4d342580"
-DB_USER = "_c676b0c0215f5654"
+# --- Shared TASK queue Postgres (Northflank) ---
+# Same DB as final-lightnovel-bot. This bot uses table `wtrlab_tasks`;
+# final uses table `tasks`. Cross-bot handoff inserts into the other table.
+# Host/port/name/user overridable; password always from .env.
+DB_HOST = (os.environ.get("DB_HOST") or "primary.final-lightnovel-bot-task-queue--87srfx6hrv5l.addon.code.run").strip()
+DB_PORT = int(os.environ.get("DB_PORT") or "29301")
+DB_NAME = (os.environ.get("DB_NAME") or "_4f9e4d342580").strip()
+DB_USER = (os.environ.get("DB_USER") or "_c676b0c0215f5654").strip()
 DB_PASSWORD = (os.environ.get("DB_PASSWORD") or "").strip()
 # Prefer SERVER_IDn so this bot can share .env with another that owns SERVER_ID.
 # No default coordinator id: unset → random worker id so two hosts never both
@@ -368,7 +385,10 @@ PREMIUM_PAY_INFO = (os.environ.get("PREMIUM_PAY_INFO") or "").strip() or (
     "Stars payments activate automatically. For PayPal, tap <b>I've paid</b> and wait for admin confirmation."
 )
 USE_SHARED_TASKS = bool(DB_PASSWORD)
-CHAPTER_DATABASE_URL = (os.environ.get("CHAPTER_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
+# --- Chapter Postgres (VPS — separate from Northflank task queue) ---
+# chapters + chapter_pulls for cache and daily chapter limits.
+# Do NOT point this at the Northflank task DB.
+CHAPTER_DATABASE_URL = (os.environ.get("CHAPTER_DATABASE_URL") or "").strip()
 
 
 
@@ -559,6 +579,81 @@ def is_wtr_url(url: str) -> bool:
     except Exception:
         return False
     return host in WTR_HOSTS
+
+
+# ---------------------- GOOGLE SHARE / SHORT LINK RESOLVE ----------------------
+SHARE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit((url or "").strip()).hostname or "").lower()
+    except Exception:
+        return ""
+
+def is_google_share_url(url: str) -> bool:
+    host = _url_host(url)
+    if host in ("share.google", "www.share.google"):
+        return True
+    try:
+        path = urllib.parse.urlsplit(url).path or ""
+    except Exception:
+        return False
+    return host in ("www.google.com", "google.com") and path.startswith("/share.google")
+
+def _is_google_host(host: str) -> bool:
+    host = (host or "").lower()
+    return (
+        host == "google.com"
+        or host.endswith(".google.com")
+        or host in ("share.google", "www.share.google", "g.co", "goo.gl")
+    )
+
+def is_wtr_lab_url(url: str) -> bool:
+    host = _url_host(url)
+    return host in ("wtr-lab.com", "www.wtr-lab.com")
+
+def resolve_google_share(url: str, timeout: int = 15):
+    """Follow share.google (and similar) to the real novel URL.
+    Returns (resolved_url, error_or_None). Non-share links are returned unchanged.
+    """
+    raw = (url or "").strip()
+    if not is_google_share_url(raw):
+        return raw, None
+    try:
+        response = requests.get(
+            raw,
+            timeout=timeout,
+            allow_redirects=True,
+            headers={"User-Agent": SHARE_UA, "Accept": "text/html,application/xhtml+xml"},
+        )
+    except Exception as error:
+        return raw, f"Could not open that Google share link ({type(error).__name__})."
+    page = response.text or ""
+    candidates = []
+    patterns = [
+        r'rel=["\']canonical["\'][^>]*href=["\']([^"\']+)',
+        r'href=["\']([^"\']+)["\'][^>]*rel=["\']canonical["\']',
+        r'property=["\']og:url["\'][^>]*content=["\']([^"\']+)',
+        r'content=["\']([^"\']+)["\'][^>]*property=["\']og:url["\']',
+    ]
+    for pattern in patterns:
+        found = re.search(pattern, page, flags=re.I)
+        if found:
+            candidates.append(html.unescape(found.group(1).strip()))
+    final_url = response.url or ""
+    if final_url:
+        candidates.append(final_url)
+    for candidate in candidates:
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        host = _url_host(candidate)
+        if host and not _is_google_host(host):
+            return candidate, None
+    return raw, "Could not read the real website behind that Google share link."
+
 
 
 def user_allowed(user_id: int) -> bool:
@@ -955,6 +1050,8 @@ def setup_shared_tasks_db() -> None:
                 ALTER TABLE wtrlab_login_status ADD COLUMN IF NOT EXISTS last_check TIMESTAMPTZ;
                 ALTER TABLE wtrlab_login_status ADD COLUMN IF NOT EXISTS since TIMESTAMPTZ;
                 ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS novel_key TEXT;
+                ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS origin_bot TEXT;
+                ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS origin_chat_id BIGINT;
                 CREATE INDEX IF NOT EXISTS wtrlab_tasks_novel_idx
                     ON wtrlab_tasks (novel_key, status);
                 UPDATE wtrlab_tasks
@@ -1005,6 +1102,19 @@ def setup_shared_tasks_db() -> None:
                     starts_at TIMESTAMPTZ NOT NULL,
                     ends_at TIMESTAMPTZ NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active'
+                );
+
+                CREATE TABLE IF NOT EXISTS wtrlab_user_bans (
+                    user_id BIGINT PRIMARY KEY,
+                    banned_until TIMESTAMPTZ,
+                    reason TEXT,
+                    banned_by BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS wtrlab_user_limits (
+                    user_id BIGINT PRIMARY KEY,
+                    chapter_cap INT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
             """)
         conn.commit()
@@ -2564,6 +2674,38 @@ def setup_local_db():
 
 def get_ban(user_id: int) -> Optional[dict]:
     """Active ban for this user, or None. Expired timed bans are removed."""
+    if USE_SHARED_TASKS:
+        try:
+            conn = shared_db()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT user_id, banned_until, reason FROM wtrlab_user_bans
+                        WHERE user_id = %s
+                        """,
+                        (int(user_id),),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        until, reason = row[1], row[2] or ""
+                        if until is not None:
+                            cur.execute(
+                                "SELECT %s <= NOW()",
+                                (until,),
+                            )
+                            if cur.fetchone()[0]:
+                                cur.execute(
+                                    "DELETE FROM wtrlab_user_bans WHERE user_id = %s",
+                                    (int(user_id),),
+                                )
+                                conn.commit()
+                                return None
+                        return {"user_id": int(user_id), "until": until, "reason": reason}
+            finally:
+                conn.close()
+        except Exception as error:
+            print(f"[BAN CHECK SHARED] {error}")
     conn = local_db()
     try:
         row = conn.execute(
@@ -4052,10 +4194,101 @@ def cancel_user_tasks(user_id: int) -> int:
         conn.close()
 
 
+def _delete_prompt_msgs(msgs, delay: int = 0) -> None:
+    msgs = list(msgs or [])
+    if not msgs:
+        return
+
+    def _run():
+        if delay:
+            time.sleep(max(0, int(delay)))
+        for cid, mid in msgs:
+            try:
+                bot.delete_message(cid, mid)
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def remember_prompt(user_id: int, msg) -> Any:
+    """Track a bot prompt so it can be deleted on reply or session expiry."""
+    if not msg:
+        return msg
+    state = pending_download.get(user_id)
+    if not state:
+        return msg
+    try:
+        state.setdefault("prompt_msgs", []).append((msg.chat.id, msg.message_id))
+        if not state.get("chat_id"):
+            state["chat_id"] = msg.chat.id
+    except Exception:
+        pass
+    return msg
+
+
+def retire_prompts(user_id: int, delay: int = 60) -> None:
+    state = pending_download.get(user_id)
+    if not state:
+        return
+    msgs = state.get("prompt_msgs") or []
+    state["prompt_msgs"] = []
+    _delete_prompt_msgs(msgs, delay=delay)
+
+
+def expire_session(user_id: int, token: Optional[str] = None, notify: bool = True) -> None:
+    state = pending_download.get(user_id)
+    if not state:
+        return
+    if token is not None and state.get("token") != token:
+        return
+    pending_download.pop(user_id, None)
+    chat_id = state.get("chat_id")
+    _delete_prompt_msgs(state.get("prompt_msgs") or [], delay=0)
+    if notify and chat_id:
+        try:
+            send_notice(
+                chat_id,
+                "This request has ended. Send the command again when you are ready.",
+                user_id=user_id,
+                delay=300,
+            )
+        except Exception:
+            pass
+
+
+def _arm_session_expiry(user_id: int, token: str) -> None:
+    def _run():
+        while True:
+            state = pending_download.get(user_id)
+            if not state or state.get("token") != token:
+                return
+            remaining = float(state.get("deadline") or 0) - time.time()
+            if remaining > 0:
+                time.sleep(min(remaining, 30))
+                continue
+            expire_session(user_id, token=token, notify=True)
+            return
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def session_start(user_id: int, **fields: Any) -> None:
+    old = pending_download.pop(user_id, None)
+    if old:
+        _delete_prompt_msgs(old.get("prompt_msgs") or [], delay=60)
     state = dict(fields)
     state["started_at"] = time.time()
+    state["deadline"] = time.time() + SESSION_SECONDS
+    state["token"] = secrets.token_hex(8)
+    state.setdefault("prompt_msgs", [])
+    if state.get("premium_msg_id") and state.get("premium_chat_id"):
+        state["prompt_msgs"].append(
+            (int(state["premium_chat_id"]), int(state["premium_msg_id"]))
+        )
+        state["chat_id"] = int(state["premium_chat_id"])
     pending_download[user_id] = state
+    _arm_session_expiry(user_id, state["token"])
 
 
 def session_get(user_id: int) -> Optional[dict[str, Any]]:
@@ -4066,6 +4299,9 @@ def session_get(user_id: int) -> Optional[dict[str, Any]]:
 def session_expired(state: Optional[dict[str, Any]]) -> bool:
     if not state:
         return False
+    deadline = state.get("deadline")
+    if deadline is not None:
+        return time.time() > float(deadline)
     started = float(state.get("started_at") or 0)
     return bool(started and (time.time() - started) > SESSION_SECONDS)
 
@@ -4074,6 +4310,7 @@ def session_touch(user_id: int) -> None:
     state = pending_download.get(user_id)
     if state is not None:
         state["started_at"] = time.time()
+        state["deadline"] = time.time() + SESSION_SECONDS
 
 
 def write_dotenv_key(key: str, value: str) -> None:
@@ -8188,6 +8425,7 @@ def send_completed_files(
 
     def send_one_document(path: Path, name: str, caption: str):
         name = telegram_epub_name(name)
+        sent = None
         for attempt in range(2):
             try:
                 with path.open("rb") as document:
@@ -8203,11 +8441,30 @@ def send_completed_files(
                     print(f"[EPUB SENT] asked={name!r} stored={stored!r}")
                 except Exception:
                     pass
-                return sent
+                break
             except Exception as error:
                 print(f"[EPUB SEND {attempt + 1}/2 ERROR] {path.name}: {error}")
                 time.sleep(5)
-        return None
+                sent = None
+        try:
+            relay_wtr_file_to_origin(task, path, caption)
+        except Exception as relay_err:
+            print(f"[RELAY] {relay_err}")
+        # Cross-bot tasks: also try HANDOFF_GROUP if user DM may fail
+        if task.get("origin_bot") and HANDOFF_GROUP and not sent:
+            try:
+                with path.open("rb") as document:
+                    bot.send_document(
+                        HANDOFF_GROUP,
+                        document,
+                        visible_file_name=name,
+                        caption=caption[:1024],
+                        timeout=300,
+                    )
+                print(f"[HANDOFF GROUP] sent {name} to {HANDOFF_GROUP}")
+            except Exception as gerr:
+                print(f"[HANDOFF GROUP] {gerr}")
+        return sent
 
     epub_size = epub_path.stat().st_size
     size_mb = epub_size / (1024 * 1024)
@@ -9505,13 +9762,14 @@ def cmd_login(message):
 
     if not USE_SHARED_TASKS:  # single server: nothing to choose
         session_start(uid, step="login_email", login_server=SERVER_ID)
-        reply_notice(
+        msg = reply_notice(
             message,
             f"📧 Login for <code>{html.escape(SERVER_ID)}</code>.\n"
             "Send the email for the WTR-Lab magic link.\n"
             f"(Expires in {SESSION_SECONDS // 60} min.)",
             parse_mode="HTML",
         )
+        remember_prompt(uid, msg)
         return
 
     try:
@@ -10491,22 +10749,245 @@ def cmd_queue(message):
     _send_long_text(message.chat.id, text, user_id=message.from_user.id)
 
 
+pending_cancel_tasks: dict[int, dict] = {}
+
+
+def cancel_task_ids(user_id: int, task_ids: list) -> list:
+    """Cancel only selected task ids that still belong to this user."""
+    if not task_ids:
+        return []
+    ids = [int(x) for x in task_ids]
+    if USE_SHARED_TASKS:
+        try:
+            n, rows = _pg_exec(
+                """
+                UPDATE wtrlab_tasks
+                SET status = 'cancelled', completed_at = NOW(),
+                    run_next = 0, paused_until = NULL
+                WHERE user_id = %s
+                  AND id = ANY(%s)
+                  AND status IN ('pending', 'running', 'paused')
+                RETURNING id
+                """,
+                (int(user_id), ids),
+                fetch=True,
+            )
+            return [int(r[0]) for r in (rows or [])]
+        except Exception as error:
+            log.error("[CANCEL SELECT] %s", error)
+            return []
+    conn = local_db()
+    try:
+        placeholders = ",".join("?" * len(ids))
+        cur = conn.execute(
+            f"""
+            UPDATE tasks
+            SET status = 'cancelled', completed_at = datetime('now'),
+                run_next = 0, paused_until = NULL
+            WHERE user_id = ?
+              AND id IN ({placeholders})
+              AND status IN ('pending', 'running', 'paused')
+            """,
+            (int(user_id), *ids),
+        )
+        conn.commit()
+        # sqlite does not return ids easily here; re-query not needed for message
+        return ids if cur.rowcount else []
+    finally:
+        conn.close()
+
+
+def _cancel_selection_timeout(user_id: int, token: str, delay: int = 600):
+    def expire():
+        time.sleep(delay)
+        state = pending_cancel_tasks.get(user_id)
+        if not state or state.get("token") != token:
+            return
+        pending_cancel_tasks.pop(user_id, None)
+        for cid, mid in state.get("prompt_msgs") or []:
+            try:
+                bot.delete_message(cid, mid)
+            except Exception:
+                pass
+        if state.get("chat_id"):
+            send_notice(
+                state["chat_id"],
+                "⌛ Your cancellation list expired. Send /cancel again.",
+                user_id=user_id,
+                delay=300,
+            )
+    threading.Thread(target=expire, daemon=True).start()
+
+
 @bot.message_handler(commands=["cancel"])
 def cmd_cancel(message):
     if deny_if_needed(message):
         return
     uid = message.from_user.id
+    chat_id = message.chat.id
     args = (message.text or "").split()[1:]
     if is_admin(uid) and args and args[0].isdigit():
         ok, msg = admin_cancel_task(int(args[0]))
         reply_notice(message, ("✅ " if ok else "⚠️ ") + msg)
         return
-    n = cancel_user_tasks(uid)
-    pending_download.pop(uid, None)
-    if n:
-        reply_notice(message, f"✅ Cancelled {n} task(s).")
+
+    # Clear any open download session prompts
+    if uid in pending_download:
+        expire_session(uid, notify=False)
+
+    rows = _fetch_task_rows(
+        user_id=uid,
+        statuses=["pending", "running", "paused"],
+    )
+    if not rows:
+        reply_notice(message, "ℹ️ You have no pending or running downloads to cancel.")
+        return
+
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(
+        telebot.types.InlineKeyboardButton("❌ Cancel all", callback_data="cancel_all"),
+        telebot.types.InlineKeyboardButton("📋 Select tasks", callback_data="cancel_select"),
+    )
+    msg = telegram_call(
+        bot.send_message,
+        chat_id,
+        f"You have {len(rows)} pending/running download(s).\n\n"
+        "Choose what you want to cancel:",
+        reply_markup=markup,
+    )
+    track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "") in ("cancel_all", "cancel_select"))
+def on_cancel_choice(call):
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    try:
+        bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+    except Exception:
+        pass
+    if call.data == "cancel_all":
+        n = cancel_user_tasks(uid)
+        bot.answer_callback_query(call.id)
+        if n:
+            send_notice(chat_id, f"✅ Cancelled {n} task(s).", user_id=uid)
+        else:
+            send_notice(chat_id, "ℹ️ Nothing to cancel.", user_id=uid)
+        return
+
+    rows = _fetch_task_rows(
+        user_id=uid,
+        statuses=["pending", "running", "paused"],
+    )
+    if not rows:
+        bot.answer_callback_query(call.id, "No tasks")
+        send_notice(chat_id, "ℹ️ No pending or running downloads to cancel.", user_id=uid)
+        return
+
+    token = secrets.token_hex(8)
+    pending_cancel_tasks[uid] = {
+        "token": token,
+        "tasks": rows,
+        "chat_id": chat_id,
+        "prompt_msgs": [],
+        "deadline": time.time() + 600,
+    }
+    text = "📋 Your pending/running downloads:\n\n"
+    for number, task in enumerate(rows, start=1):
+        title = (task.get("novel_title") or "").strip() or "—"
+        text += (
+            f"{number}. Task ID: {task['id']}\n"
+            f"   Status: {task['status']}\n"
+            f"   Title: {title}\n"
+            f"   URL: {task['url']}\n"
+            f"   Range: {task['chapter_range']}\n"
+            f"-----------------------------\n"
+        )
+    list_msg = None
+    try:
+        list_msg = bot.send_message(chat_id, text[:4000], link_preview_options=LINK_PREVIEW_OFF)
+    except Exception as e:
+        log.exception("cancel list: %s", e)
+    prompt = send_notice(
+        chat_id,
+        (
+            "Reply with task numbers or task IDs to cancel.\n\n"
+            "Examples:\n"
+            "1 3 5\n"
+            "or Task ID like\n"
+            "85385 564890\n\n"
+            "This selection expires after 10 minutes."
+        ),
+        user_id=uid,
+        delay=600,
+    )
+    state = pending_cancel_tasks.get(uid) or {}
+    if list_msg:
+        state.setdefault("prompt_msgs", []).append((chat_id, list_msg.message_id))
+    if prompt:
+        state.setdefault("prompt_msgs", []).append((chat_id, prompt.message_id))
+    pending_cancel_tasks[uid] = state
+    _cancel_selection_timeout(uid, token, 600)
+    bot.answer_callback_query(call.id)
+
+
+def handle_cancel_selection_text(message) -> bool:
+    """If user is in cancel-select mode, handle their reply. Return True if handled."""
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    state = pending_cancel_tasks.get(uid)
+    if not state:
+        return False
+    if float(state.get("deadline") or 0) < time.time():
+        pending_cancel_tasks.pop(uid, None)
+        send_notice(chat_id, "⌛ Your cancellation list expired. Send /cancel again.", user_id=uid, delay=300)
+        return True
+    tasks = state.get("tasks") or []
+    pending_cancel_tasks.pop(uid, None)
+    _delete_prompt_msgs(state.get("prompt_msgs") or [], delay=30)
+    raw_tokens = re.split(r"[\s,]+", (message.text or "").strip())
+    raw_tokens = [t for t in raw_tokens if t]
+    if not raw_tokens:
+        send_notice(chat_id, "❌ Enter one or more list numbers or task IDs.", user_id=uid)
+        return True
+    task_ids_in_list = {int(t["id"]) for t in tasks}
+    selected = set()
+    ignored = []
+    for token in raw_tokens:
+        if not token.isdigit():
+            ignored.append(token)
+            continue
+        value = int(token)
+        if value in task_ids_in_list:
+            selected.add(value)
+        elif 1 <= value <= len(tasks):
+            selected.add(int(tasks[value - 1]["id"]))
+        else:
+            ignored.append(token)
+    if not selected:
+        send_notice(
+            chat_id,
+            f"❌ No matching tasks found. Ignored: {', '.join(ignored) or 'your input'}\n\n"
+            "Send /cancel and select tasks again.",
+            user_id=uid,
+        )
+        return True
+    cancelled = cancel_task_ids(uid, list(selected))
+    if cancelled:
+        send_notice(
+            chat_id,
+            f"❌ Cancelled task(s): {', '.join(str(x) for x in cancelled)}",
+            user_id=uid,
+        )
     else:
-        reply_notice(message, "ℹ️ Nothing to cancel.")
+        send_notice(chat_id, "ℹ️ None of those tasks were still pending or running.", user_id=uid)
+    if ignored:
+        send_notice(
+            chat_id,
+            f"ℹ️ Ignored invalid/non-matching entries: {', '.join(ignored)}",
+            user_id=uid,
+        )
+    return True
 
 
 @bot.message_handler(commands=["pause", "stop"])
@@ -10549,14 +11030,12 @@ def cmd_download(message):
         ok, msg = admin_start_task(int(args[0]))
         reply_notice(message, ("✅ " if ok else "⚠️ ") + msg)
         return
-    session_start(message.from_user.id, step="url")
-    reply_notice(
+    session_start(message.from_user.id, step="url", chat_id=message.chat.id)
+    msg = reply_notice(
         message,
-        "📌 Send a WTR-Lab novel URL.\n"
-        "Example:\n"
-        "https://wtr-lab.com/en/novel/12345/some-slug\n\n"
-        f"(This step expires in {SESSION_SECONDS // 60} minutes.)",
+        "📌 Send a WTR-Lab novel URL",
     )
+    remember_prompt(message.from_user.id, msg)
 
 
 @bot.message_handler(commands=["set"])
@@ -10700,16 +11179,13 @@ def on_text(message):
         return
 
     uid = message.from_user.id
+    if handle_cancel_selection_text(message):
+        return
     state = session_get(uid)
     if not state:
         return
     if session_expired(state):
-        pending_download.pop(uid, None)
-        reply_notice(
-            message,
-            "⏰ Session expired (10 minutes). Send the command again "
-            "(/download, /login, or /set).",
-        )
+        expire_session(uid, token=state.get("token"), notify=True)
         return
 
     text = message.text.strip()
@@ -10850,38 +11326,117 @@ def on_text(message):
         return
 
     if state.get("step") == "url":
-        if not is_wtr_url(text):
-            reply_notice(
-                message,
-                "🚫 Only wtr-lab.com links work with this bot.\n"
-                "Send a valid URL or /cancel.",
-            )
+        resolved, share_err = resolve_google_share(text)
+        if share_err:
+            reply_notice(message, f"⚠️ {share_err}")
             return
-        state["url"] = text
-        state["step"] = "range"
-        markup = telebot.types.InlineKeyboardMarkup()
-        all_label = "📚 All chapters"
-        range_help = (
-            "Select chapter range:\n\n"
-            "📚 All chapters → from the start (uses cache + daily site limit)\n"
-            "↔️ Custom range → e.g. 40-60 or 40 60\n\n"
-            "Chapters already on the server are free."
+        if resolved != text:
+            print(f"[SHARE] {text} -> {resolved}")
+            text = resolved
+        if is_wtr_url(text) or is_wtr_lab_url(text):
+            retire_prompts(uid, delay=60)
+            state["url"] = text
+            state["step"] = "range"
+            state.pop("handoff", None)
+            markup = telebot.types.InlineKeyboardMarkup()
+            all_label = "📚 All chapters"
+            range_help = (
+                "Select chapter range:\n\n"
+                "📚 All chapters → from the start (uses cache + daily site limit)\n"
+                "↔️ Custom range → e.g. 40-60 or 40 60\n\n"
+                "Chapters already on the server are free."
+            )
+            markup.add(
+                telebot.types.InlineKeyboardButton(
+                    all_label, callback_data="range_all"
+                ),
+                telebot.types.InlineKeyboardButton(
+                    "↔️ Custom range", callback_data="range_custom"
+                ),
+            )
+            msg = telegram_call(
+                bot.send_message,
+                message.chat.id,
+                range_help,
+                reply_markup=markup,
+            )
+            track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
+            remember_prompt(uid, msg)
+            return
+        # Non-WTR http(s) link → offer queue on the final lightnovel bot
+        try:
+            parsed = urllib.parse.urlparse(text)
+            is_http = parsed.scheme in ("http", "https") and bool(parsed.netloc)
+        except Exception:
+            is_http = False
+        if is_http:
+            retire_prompts(uid, delay=60)
+            state["url"] = text
+            state["step"] = "handoff_final"
+            state["handoff"] = "final"
+            markup = telebot.types.InlineKeyboardMarkup()
+            markup.add(
+                telebot.types.InlineKeyboardButton("Yes", callback_data="xf_yes"),
+                telebot.types.InlineKeyboardButton("No", callback_data="xf_no"),
+            )
+            msg = telegram_call(
+                bot.send_message,
+                message.chat.id,
+                (
+                    f"This bot does not support that site.\n"
+                    f"Please use @{FINAL_BOT_USERNAME}, which may or may not support that site "
+                    "to download that novel.\n\n"
+                    "If you want, I can help you queue this novel on that bot for you. "
+                    "Do you want me to do that?\n\n"
+                    f"🔗 {text}"
+                ),
+                reply_markup=markup,
+            )
+            track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
+            remember_prompt(uid, msg)
+            return
+        reply_notice(
+            message,
+            "🚫 Only wtr-lab.com links work with this bot.\n"
+            "Send a valid URL or /cancel.",
         )
-        markup.add(
-            telebot.types.InlineKeyboardButton(
-                all_label, callback_data="range_all"
+        return
+
+    if state.get("step") == "handoff_final_custom":
+        url = state.get("url")
+        pending_download.pop(uid, None)
+        if not url:
+            reply_notice(message, "Session expired. Send /download again.")
+            return
+        tid, err = queue_final_task(
+            chat_id=message.chat.id,
+            user_id=uid,
+            url=url,
+            chapter_range=text,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            last_name=message.from_user.last_name,
+            origin_chat_id=message.chat.id,
+        )
+        if err:
+            reply_notice(message, f"❌ {err}")
+            return
+        token_note = ""
+        if not FINAL_BOT_TOKEN:
+            token_note = (
+                f"\n\nFINAL_BOT_TOKEN is not set on this server; wait in {HANDOFF_GROUP} "
+                f"or /start @{FINAL_BOT_USERNAME}."
+            )
+        reply_notice(
+            message,
+            (
+                f"✅ Queued on @{FINAL_BOT_USERNAME} as task #{tid} (EPUB).\n\n"
+                f"Please send /start to @{FINAL_BOT_USERNAME} for it to privately message you "
+                f"with the file when the download is complete, or go to {HANDOFF_GROUP} "
+                f"and wait for the file there."
+                f"{token_note}"
             ),
-            telebot.types.InlineKeyboardButton(
-                "↔️ Custom range", callback_data="range_custom"
-            ),
         )
-        msg = telegram_call(
-            bot.send_message,
-            message.chat.id,
-            range_help,
-            reply_markup=markup,
-        )
-        track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
         return
 
     if state.get("step") == "custom_range":
@@ -11639,6 +12194,286 @@ def on_auto_continue_choice(call):
     bot.answer_callback_query(call.id)
 
 
+
+def final_bot_limit_block(user_id: int) -> Optional[str]:
+    """Respect @final_lightnovel_bot user_controls bans and daily task limits."""
+    if not USE_SHARED_TASKS:
+        return "Shared DB is required to queue on the other bot."
+    try:
+        conn = shared_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT is_banned, daily_task_limit FROM user_controls WHERE user_id = %s",
+                    (int(user_id),),
+                )
+                row = cur.fetchone()
+                if row:
+                    is_banned, daily_limit = row[0], row[1]
+                    if is_banned:
+                        return f"You are banned from creating tasks on @{FINAL_BOT_USERNAME}."
+                    if daily_limit is not None:
+                        cur.execute(
+                            """
+                            SELECT COUNT(*) FROM tasks
+                            WHERE user_id = %s
+                              AND status IN ('pending', 'running', 'done')
+                              AND created_at >= NOW() - INTERVAL '24 hours'
+                            """,
+                            (int(user_id),),
+                        )
+                        count = int(cur.fetchone()[0])
+                        if count >= int(daily_limit):
+                            return (
+                                f"You have hit your task limit on @{FINAL_BOT_USERNAME} "
+                                f"({daily_limit} task(s) / 24h)."
+                            )
+        finally:
+            conn.close()
+    except Exception as error:
+        log.exception("[FINAL LIMIT] %s", error)
+        return f"Could not check limits on @{FINAL_BOT_USERNAME}: {error}"
+    return None
+
+
+def queue_final_task(
+    *,
+    chat_id: int,
+    user_id: int,
+    url: str,
+    chapter_range: str,
+    username=None,
+    first_name=None,
+    last_name=None,
+    origin_chat_id=None,
+):
+    """Insert into the final bot's tasks table. Returns (task_id, error)."""
+    if not USE_SHARED_TASKS:
+        return None, "Shared DB is required to queue on the other bot."
+    block = final_bot_limit_block(user_id)
+    if block:
+        return None, block
+    # Normalize range to final-bot style ("all" or "start end")
+    text = (chapter_range or "all").strip().replace("–", "-")
+    if text.lower() in ("", "all", "full"):
+        chapter_range = "all"
+    else:
+        parts = re.findall(r"\d+", text)
+        if len(parts) != 2:
+            return None, "Invalid range. Use e.g. 40-60 or 40 60"
+        start, end = int(parts[0]), int(parts[1])
+        if start < 1 or end < start:
+            return None, "Start must be ≥ 1 and ≤ end."
+        chapter_range = f"{start} {end}"
+    try:
+        conn = shared_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s);", (int(user_id),))
+                # ensure origin columns exist
+                cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_bot TEXT;")
+                cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_chat_id BIGINT;")
+                cur.execute(
+                    """
+                    INSERT INTO tasks (
+                        user_id, chat_id, username, first_name, last_name,
+                        url, chapter_range, crawler_version, output_format,
+                        origin_bot, origin_chat_id, status
+                    ) VALUES (
+                        %s,%s,%s,%s,%s,%s,%s,'v4','epub','wtr',%s,'pending'
+                    )
+                    RETURNING id
+                    """,
+                    (
+                        int(user_id),
+                        int(user_id),
+                        username,
+                        first_name,
+                        last_name,
+                        url,
+                        chapter_range,
+                        int(origin_chat_id) if origin_chat_id is not None else int(chat_id),
+                    ),
+                )
+                row = cur.fetchone()
+                tid = int(row[0])
+            conn.commit()
+            return tid, None
+        finally:
+            conn.close()
+    except Exception as error:
+        log.exception("[QUEUE FINAL] %s", error)
+        return None, f"Queue error: {error}"
+
+
+def telegram_api_send_document(token: str, chat_id, file_path, caption: str = "") -> bool:
+    if not token or not file_path or not Path(file_path).is_file():
+        return False
+    try:
+        size = Path(file_path).stat().st_size
+    except OSError:
+        return False
+    if size > 48 * 1024 * 1024:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={
+                    "chat_id": str(chat_id),
+                    "text": (
+                        f"{(caption or 'Your file is ready.')[:800]}\n\n"
+                        f"This file is over 48 MB, so get it from {HANDOFF_GROUP}."
+                    ),
+                },
+                timeout=30,
+            )
+        except Exception:
+            pass
+        return False
+    try:
+        with open(file_path, "rb") as fh:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": str(chat_id), "caption": (caption or "")[:1024]},
+                files={"document": (Path(file_path).name, fh)},
+                timeout=300,
+            )
+        data = resp.json() if resp is not None else {}
+        return bool(data.get("ok"))
+    except Exception as error:
+        print(f"[RELAY DOC] {error}")
+        return False
+
+
+def relay_wtr_file_to_origin(task: dict, file_path, caption: str = "") -> bool:
+    origin = str((task or {}).get("origin_bot") or "").lower()
+    if origin != "final":
+        return False
+    token = FINAL_BOT_TOKEN
+    chat = (task or {}).get("origin_chat_id")
+    if not token or not chat:
+        return False
+    return telegram_api_send_document(token, chat, file_path, caption)
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "") in ("xf_yes", "xf_no"))
+def on_final_handoff_choice(call):
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    state = pending_download.get(uid)
+    try:
+        bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+    except Exception:
+        pass
+    if not state or state.get("handoff") != "final" or session_expired(state):
+        expire_session(uid, notify=False)
+        bot.answer_callback_query(call.id, "Expired")
+        return
+    if call.data == "xf_no":
+        pending_download.pop(uid, None)
+        bot.answer_callback_query(call.id, "Not queued")
+        send_notice(
+            chat_id,
+            f"Okay. You can open @{FINAL_BOT_USERNAME} yourself if you still want that novel.",
+            user_id=uid,
+        )
+        return
+    block = final_bot_limit_block(uid)
+    if block:
+        pending_download.pop(uid, None)
+        bot.answer_callback_query(call.id, "Limit reached")
+        send_notice(chat_id, f"❌ {block}", user_id=uid)
+        return
+    state["step"] = "handoff_final_range"
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(
+        telebot.types.InlineKeyboardButton("📚 All chapters", callback_data="xfr_all"),
+        telebot.types.InlineKeyboardButton("↔️ Custom range", callback_data="xfr_custom"),
+    )
+    try:
+        bot.edit_message_text(
+            (
+                f"Select chapter range for @{FINAL_BOT_USERNAME}.\n"
+                "Queued as EPUB.\n\n"
+                "📚 All chapters → full novel\n"
+                "↔️ Custom range → e.g. 40-60 or 40 60"
+            ),
+            chat_id,
+            call.message.message_id,
+            reply_markup=markup,
+        )
+        remember_prompt(uid, call.message)
+    except Exception:
+        msg = telegram_call(
+            bot.send_message,
+            chat_id,
+            f"Select chapter range for @{FINAL_BOT_USERNAME} (EPUB).",
+            reply_markup=markup,
+        )
+        remember_prompt(uid, msg)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "") in ("xfr_all", "xfr_custom"))
+def on_final_handoff_range(call):
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    state = pending_download.get(uid)
+    try:
+        bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+    except Exception:
+        pass
+    if not state or state.get("handoff") != "final" or not state.get("url"):
+        bot.answer_callback_query(call.id, "Expired")
+        return
+    if call.data == "xfr_custom":
+        state["step"] = "handoff_final_custom"
+        msg = telegram_call(
+            bot.send_message,
+            chat_id,
+            "↔️ Send the range, e.g. <code>40-60</code> or <code>40 60</code>",
+            parse_mode="HTML",
+        )
+        track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
+        remember_prompt(uid, msg)
+        bot.answer_callback_query(call.id)
+        return
+    # all
+    pending_download.pop(uid, None)
+    tid, err = queue_final_task(
+        chat_id=chat_id,
+        user_id=uid,
+        url=state["url"],
+        chapter_range="all",
+        username=call.from_user.username,
+        first_name=call.from_user.first_name,
+        last_name=call.from_user.last_name,
+        origin_chat_id=chat_id,
+    )
+    bot.answer_callback_query(call.id)
+    if err:
+        send_notice(chat_id, f"❌ {err}", user_id=uid)
+        return
+    token_note = ""
+    if not FINAL_BOT_TOKEN:
+        token_note = (
+            f"\n\nThis server does not have FINAL_BOT_TOKEN set, so I cannot also "
+            f"push the finished file back into this chat. Wait in {HANDOFF_GROUP}, "
+            f"or send /start to @{FINAL_BOT_USERNAME}."
+        )
+    send_notice(
+        chat_id,
+        (
+            f"✅ Queued on @{FINAL_BOT_USERNAME} as task #{tid} (EPUB).\n\n"
+            f"Please send /start to @{FINAL_BOT_USERNAME} for it to privately message you "
+            f"with the file when the download is complete, or go to {HANDOFF_GROUP} "
+            f"and wait for the file there."
+            f"{token_note}"
+        ),
+        user_id=uid,
+    )
+
+
+
 @bot.callback_query_handler(func=lambda c: c.data in ("range_all", "range_custom"))
 def on_range_choice(call):
     uid = call.from_user.id
@@ -11665,6 +12500,7 @@ def on_range_choice(call):
             parse_mode="HTML",
         )
         track_and_autodelete(msg, uid, DELETE_AFTER_NOTICE)
+        remember_prompt(uid, msg)
         bot.answer_callback_query(call.id)
         return
 
@@ -11932,6 +12768,18 @@ def main():
         load_shared_config()
     except Exception as e:
         print(f"[CONFIG] {e}")
+    try:
+        if USE_SHARED_TASKS:
+            set_shared_config("CHAPTER_CAP", str(DEFAULT_CHAPTER_CAP))
+            set_shared_config("DAILY_TASK_LIMIT", str(DAILY_TASK_LIMIT))
+            set_shared_config("PREMIUM_CHAPTERS_PER_DAY", str(PREMIUM_CHAPTERS_PER_DAY))
+            set_shared_config("PREMIUM_TASKS_PER_DAY", str(PREMIUM_TASKS_PER_DAY))
+            print(
+                f"[CONFIG] published CHAPTER_CAP={DEFAULT_CHAPTER_CAP} "
+                f"DAILY_TASK_LIMIT={DAILY_TASK_LIMIT}"
+            )
+    except Exception as e:
+        print(f"[CONFIG publish] {e}")
 
     print(
         f"[MODE] SERVER_ID={SERVER_ID} QUEUE_POOL={QUEUE_POOL} "
