@@ -2753,9 +2753,10 @@ def ban_user(user_id: int, days: Optional[int], by: int, reason: str = "") -> Op
             (int(user_id), until, reason, int(by)),
         )
         conn.commit()
-        return until
     finally:
         conn.close()
+    _shared_ban_set(user_id, until, reason, by)
+    return until
 
 
 def unban_user(user_id: int) -> bool:
@@ -2763,9 +2764,57 @@ def unban_user(user_id: int) -> bool:
     try:
         cur = conn.execute("DELETE FROM user_bans WHERE user_id = ?", (int(user_id),))
         conn.commit()
-        return cur.rowcount > 0
+        removed = cur.rowcount > 0
     finally:
         conn.close()
+    removed_shared = _shared_ban_delete(user_id)
+    return removed or removed_shared
+
+
+def _shared_ban_set(user_id: int, until: Optional[str], reason: str, by: int) -> None:
+    """Mirror a ban into Postgres so the final bot (and other workers) see it."""
+    if not USE_SHARED_TASKS:
+        return
+    try:
+        conn = shared_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO wtrlab_user_bans (user_id, banned_until, reason, banned_by)
+                    VALUES (%s, CASE WHEN %s IS NULL THEN NULL
+                                     ELSE (%s || '+00')::timestamptz END, %s, %s)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        banned_until = EXCLUDED.banned_until,
+                        reason = EXCLUDED.reason,
+                        banned_by = EXCLUDED.banned_by,
+                        created_at = NOW()
+                    """,
+                    (int(user_id), until, until, reason, int(by)),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as error:
+        print(f"[BAN SYNC] set failed: {error}")
+
+
+def _shared_ban_delete(user_id: int) -> bool:
+    if not USE_SHARED_TASKS:
+        return False
+    try:
+        conn = shared_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM wtrlab_user_bans WHERE user_id = %s", (int(user_id),))
+                removed = cur.rowcount > 0
+            conn.commit()
+            return removed
+        finally:
+            conn.close()
+    except Exception as error:
+        print(f"[BAN SYNC] delete failed: {error}")
+        return False
 
 
 def resolve_user_ref(ref: str) -> Optional[int]:
@@ -2811,6 +2860,23 @@ def username_for(user_id: Optional[int]) -> str:
 
 
 def get_user_cap_override(user_id: int) -> Optional[int]:
+    if USE_SHARED_TASKS:
+        try:
+            pg = shared_db()
+            try:
+                with pg.cursor() as cur:
+                    cur.execute(
+                        "SELECT chapter_cap FROM wtrlab_user_limits WHERE user_id = %s",
+                        (int(user_id),),
+                    )
+                    row = cur.fetchone()
+                if row:
+                    value = row["chapter_cap"] if isinstance(row, dict) else row[0]
+                    return int(value)
+            finally:
+                pg.close()
+        except Exception as error:
+            print(f"[CAP SYNC] read failed: {error}")
     conn = local_db()
     try:
         row = conn.execute(
@@ -2842,6 +2908,83 @@ def set_user_cap_override(user_id: int, cap: Optional[int]) -> None:
         conn.commit()
     finally:
         conn.close()
+    _shared_cap_set(user_id, cap)
+
+
+def _shared_cap_set(user_id: int, cap: Optional[int]) -> None:
+    """Mirror a per-user chapter cap into Postgres (cap=None removes it)."""
+    if not USE_SHARED_TASKS:
+        return
+    try:
+        conn = shared_db()
+        try:
+            with conn.cursor() as cur:
+                if cap is None:
+                    cur.execute(
+                        "DELETE FROM wtrlab_user_limits WHERE user_id = %s", (int(user_id),)
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO wtrlab_user_limits (user_id, chapter_cap)
+                        VALUES (%s, %s)
+                        ON CONFLICT (user_id) DO UPDATE SET
+                            chapter_cap = EXCLUDED.chapter_cap, updated_at = NOW()
+                        """,
+                        (int(user_id), int(cap)),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as error:
+        print(f"[CAP SYNC] write failed: {error}")
+
+
+def sync_local_bans_limits_to_shared() -> None:
+    """One-time-safe startup copy of existing local bans/caps into Postgres."""
+    if not USE_SHARED_TASKS:
+        return
+    conn = local_db()
+    try:
+        bans = conn.execute(
+            "SELECT user_id, banned_until, reason, banned_by FROM user_bans"
+        ).fetchall()
+        caps = conn.execute("SELECT user_id, chapter_cap FROM user_limits").fetchall()
+    except Exception as error:
+        print(f"[SYNC] local read failed: {error}")
+        return
+    finally:
+        conn.close()
+    try:
+        pg = shared_db()
+        try:
+            with pg.cursor() as cur:
+                for r in bans:
+                    until = r["banned_until"]
+                    cur.execute(
+                        """
+                        INSERT INTO wtrlab_user_bans (user_id, banned_until, reason, banned_by)
+                        VALUES (%s, CASE WHEN %s IS NULL THEN NULL
+                                         ELSE (%s || '+00')::timestamptz END, %s, %s)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        (int(r["user_id"]), until, until, r["reason"] or "",
+                         int(r["banned_by"] or 0)),
+                    )
+                for r in caps:
+                    cur.execute(
+                        """
+                        INSERT INTO wtrlab_user_limits (user_id, chapter_cap)
+                        VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        (int(r["user_id"]), int(r["chapter_cap"])),
+                    )
+            pg.commit()
+        finally:
+            pg.close()
+        print(f"[SYNC] mirrored {len(bans)} bans, {len(caps)} caps to shared DB")
+    except Exception as error:
+        print(f"[SYNC] shared write failed: {error}")
 
 
 def log_action(
@@ -4234,6 +4377,20 @@ def retire_prompts(user_id: int, delay: int = 60) -> None:
     msgs = state.get("prompt_msgs") or []
     state["prompt_msgs"] = []
     _delete_prompt_msgs(msgs, delay=delay)
+
+
+def close_session(user_id: int, delay: int = 30):
+    """End a prompt session (user answered / finished) and clean up its prompts.
+
+    Plain ``pending_download.pop`` left the "Select chapter range…" / handoff prompts
+    in the chat until the 24h notice timer; this removes them shortly after.
+    """
+    state = pending_download.pop(user_id, None)
+    if state:
+        _delete_prompt_msgs(state.get("prompt_msgs") or [], delay=delay)
+        state["prompt_msgs"] = []
+    return state
+
 
 
 def expire_session(user_id: int, token: Optional[str] = None, notify: bool = True) -> None:
@@ -6018,7 +6175,7 @@ class WtrBrowser:
                             )
                         state = pending_download.get(user_id) if user_id is not None else None
                         if state and str(state.get("step", "")).startswith("login"):
-                            pending_download.pop(user_id, None)
+                            close_session(user_id)
                         return
             raise TaskCancelled()
         finally:
@@ -6165,7 +6322,7 @@ def do_magic_login(
             current_login_user = None
         state = pending_download.get(user_id)
         if state and str(state.get("step", "")).startswith("login"):
-            pending_download.pop(user_id, None)
+            close_session(user_id)
         if owned and browser:
             browser.close()
 
@@ -8152,6 +8309,28 @@ def send_cover_photo(chat_id, cover_path: Path, caption: str):
     return None
 
 
+def is_transient_skip_reason(reason: str) -> bool:
+    """True for temporary failures (HTTP 5xx, timeouts) that are worth one more try."""
+    text = (reason or "").lower()
+    if any(
+        token in text
+        for token in ("ai-lock", "locked", "waiting for crawling", "check back later")
+    ):
+        return False
+    return any(
+        token in text
+        for token in (
+            "content request failed",
+            "http 5",
+            "timeout",
+            "timed out",
+            "empty result",
+            "temporar",
+            "connection",
+        )
+    )
+
+
 def format_skipped_chapters_note(
     skipped: list[tuple[int, str]],
     *,
@@ -9012,6 +9191,8 @@ def process_task(task: dict, browser: WtrBrowser):
         )
         # Chapters soft-skipped while still finishing the run (AI-lock / not crawled).
         skipped_chapters: list[tuple[int, str]] = []
+        # When each soft-skipped chapter failed (monotonic), for the one-time retry pass.
+        skip_failed_at: dict[int, float] = {}
 
         if to_fetch:
             sample = [ch.order for ch in to_fetch[:12]]
@@ -9051,11 +9232,96 @@ def process_task(task: dict, browser: WtrBrowser):
                 ),
             )
 
+        retried_orders: set[int] = set()
+        by_order = {ch.order: ch for ch in requested}
+
+        def pending_retry_orders() -> list[int]:
+            return [
+                order
+                for order, reason in skipped_chapters
+                if order in skip_failed_at
+                and order not in retried_orders
+                and is_transient_skip_reason(reason)
+            ]
+
+        def retry_transient_skips() -> None:
+            """One more try (each chapter once) for temporary failures such as HTTP 500.
+
+            Each chapter waits until 60s after its own failure. AI-locked and
+            "waiting for crawling" chapters are never retried.
+            """
+            nonlocal completed, network_fetches_this_run
+            orders = pending_retry_orders()
+            if not orders:
+                return
+            print(f"[SKIP RETRY] second try for chapters {orders}")
+            recovered: set[int] = set()
+            for order in orders:
+                if is_cancelled(task_id):
+                    raise TaskCancelled()
+                if pulls_remaining(user_id, unlimited_pulls) <= 0:
+                    break
+                retried_orders.add(order)
+                wait_left = 60.0 - (time.monotonic() - skip_failed_at[order])
+                if wait_left > 0:
+                    edit_progress(
+                        progress,
+                        (
+                            f"📖 {novel.title}\n\n"
+                            f"🔁 Retrying chapter {order} (temporary site error) "
+                            f"in {int(wait_left)}s..."
+                        ),
+                    )
+                    time.sleep(wait_left)
+                retry_chapter = by_order.get(order)
+                if retry_chapter is None:
+                    continue
+                try:
+                    retry_title, retry_xhtml = client.download_chapter(
+                        novel,
+                        retry_chapter,
+                        novel_dir,
+                        task_id=task_id,
+                        chat_id=chat_id,
+                        user_id=user_id,
+                    )
+                    if retry_title is None or retry_xhtml is None:
+                        raise WtrError("empty result")
+                except Exception as retry_err:
+                    print(f"[SKIP RETRY] ch {order} still failing: {retry_err}")
+                    continue
+                retry_path = novel_dir / "chapters" / f"{order:05}.xhtml"
+                atomic_write_text(retry_path, retry_xhtml)
+                cache_chapter(
+                    novel.novel_id,
+                    order,
+                    retry_chapter.chapter_id,
+                    retry_title,
+                    retry_path,
+                )
+                if register_chapter_pull(user_id, novel.novel_id, order):
+                    network_fetches_this_run += 1
+                completed += 1
+                recovered.add(order)
+                print(f"[SKIP RETRY] ch {order} recovered")
+            if recovered:
+                skipped_chapters[:] = [
+                    item for item in skipped_chapters if item[0] not in recovered
+                ]
+
         crawl_started_at = time.monotonic()
 
         for chapter in to_fetch:
             if is_cancelled(task_id):
                 raise TaskCancelled()
+
+            # Keep enough daily allowance for the skipped chapters' retry: once the
+            # remaining pulls equal the number waiting for a retry, retry them now,
+            # before spending the last pulls on later chapters. Failed retries cost
+            # nothing, so whatever allowance is left still goes to the next chapters.
+            waiting = pending_retry_orders()
+            if waiting and pulls_remaining(user_id, unlimited_pulls) <= len(waiting):
+                retry_transient_skips()
 
             # CHAPTER_CAP = daily first-time network fetches per user,
             # UNIVERSAL across all novels (does not reset per novel).
@@ -9209,6 +9475,7 @@ def process_task(task: dict, browser: WtrBrowser):
                 if not site_reason:
                     site_reason = "WTR-Lab chapter error"
                 skipped_chapters.append((chapter.order, site_reason))
+                skip_failed_at[chapter.order] = time.monotonic()
                 err_l = site_reason.lower()
                 kind = (
                     "CRAWL WAIT"
@@ -9325,6 +9592,10 @@ def process_task(task: dict, browser: WtrBrowser):
                     ),
                 )
 
+        # Chapters that failed temporarily get exactly one more try (see
+        # retry_transient_skips). Anything left over, e.g. no allowance, stays skipped.
+        retry_transient_skips()
+
         # EPUB range: requested span (All = 1..unlocked includes free cache).
         pack_start, pack_end = start, end
         if stopped_by_pull_cap:
@@ -9359,6 +9630,17 @@ def process_task(task: dict, browser: WtrBrowser):
                 send_notice(chat_id, daily_usage_summary(user_id), user_id=user_id)
                 return
             pack_end = max(have_nos)
+
+        # Name the EPUB after the chapters it really contains: leading/trailing
+        # chapters that were skipped (locked / failed) are not claimed in the title.
+        present_nos = [
+            ch.order
+            for ch in requested
+            if cache_has_chapter(novel.novel_id, ch.order)
+        ]
+        if present_nos:
+            pack_start = max(pack_start, min(present_nos))
+            pack_end = min(pack_end, max(present_nos))
 
         edit_progress(
             progress,
@@ -10257,7 +10539,7 @@ def cmd_banuser(message):
     reason = " ".join(rest)[:200]
     until = ban_user(uid, days, message.from_user.id, reason)
     cancelled = cancel_user_tasks(uid)
-    pending_download.pop(uid, None)
+    close_session(uid)
     log_action(None, None, uid, username_for(uid), "banned",
                f"by {message.from_user.id}; until={until or 'forever'}; {reason}")
     try:
@@ -11201,7 +11483,7 @@ def on_text(message):
         if not yes and not no:
             reply_notice(message, "Reply <b>yes</b> or <b>no</b>.", parse_mode="HTML")
             return
-        pending_download.pop(uid, None)
+        close_session(uid)
         if no:
             reply_notice(
                 message,
@@ -11257,7 +11539,7 @@ def on_text(message):
             return
         ok, msg_text = _begin_login(uid, choice, fleet)
         if not ok:
-            pending_download.pop(uid, None)
+            close_session(uid)
         reply_notice(message, msg_text, parse_mode="HTML")
         return
 
@@ -11275,7 +11557,7 @@ def on_text(message):
                 target.lower(), "login_start", json.dumps(request), uid
             )
             if not cid:
-                pending_download.pop(uid, None)
+                close_session(uid)
                 reply_notice(
                     message,
                     f"⚠️ Could not send the login request to {target}. Try /login again.",
@@ -11404,7 +11686,16 @@ def on_text(message):
 
     if state.get("step") == "handoff_final_custom":
         url = state.get("url")
-        pending_download.pop(uid, None)
+        range_err = validate_final_range(text)
+        if range_err:
+            # Typo: keep the session alive so the user can just resend the range.
+            reply_notice(
+                message,
+                f"⚠️ {range_err}\nTry again, e.g. <code>40-60</code>, or /cancel.",
+                parse_mode="HTML",
+            )
+            return
+        close_session(uid)
         if not url:
             reply_notice(message, "Session expired. Send /download again.")
             return
@@ -11441,7 +11732,7 @@ def on_text(message):
 
     if state.get("step") == "custom_range":
         url = state.get("url")
-        pending_download.pop(uid, None)
+        close_session(uid)
         if not url:
             reply_notice(message, "Session expired. Send /download again.")
             return
@@ -12013,7 +12304,7 @@ def on_pay_choice(call):
     state = pending_download.get(uid)
     if not state or state.get("step") != "premium_pay" or session_expired(state):
         bot.answer_callback_query(call.id, "Session expired — /premium again")
-        pending_download.pop(uid, None)
+        close_session(uid)
         return
     if call.data == "pay_paypal":
         markup = telebot.types.InlineKeyboardMarkup()
@@ -12052,7 +12343,7 @@ def on_pay_choice(call):
         bot.answer_callback_query(call.id)
         return
     if call.data == "pay_cancel":
-        pending_download.pop(uid, None)
+        close_session(uid)
         try:
             bot.edit_message_text("Cancelled.", call.message.chat.id, call.message.message_id)
         except Exception:
@@ -12060,7 +12351,7 @@ def on_pay_choice(call):
         bot.answer_callback_query(call.id)
         return
     if call.data == "pay_done":
-        pending_download.pop(uid, None)
+        close_session(uid)
         u = call.from_user
         uname = u.username or "—"
         fname = ((u.first_name or "") + " " + (u.last_name or "")).strip()
@@ -12108,7 +12399,7 @@ def on_login_srv(call):
 def on_stopac(call):
     uid = call.from_user.id
     if session_expired(pending_download.get(uid)):
-        pending_download.pop(uid, None)
+        close_session(uid)
         bot.answer_callback_query(call.id, "Expired")
         return
     arg = (call.data or "").split(":", 1)[-1]
@@ -12133,7 +12424,7 @@ def on_stopac(call):
             conn.commit()
         finally:
             conn.close()
-        pending_download.pop(uid, None)
+        close_session(uid)
         bot.answer_callback_query(call.id, "Stopped")
         try:
             bot.edit_message_text(
@@ -12152,13 +12443,13 @@ def on_auto_continue_choice(call):
     uid = call.from_user.id
     state = pending_download.get(uid)
     if not state or state.get("step") != "auto_continue" or session_expired(state):
-        pending_download.pop(uid, None)
+        close_session(uid)
         bot.answer_callback_query(call.id, "Session expired")
         return
     url = state.get("url")
     cr = state.get("chapter_range") or "all"
     want_ac = call.data == "ac_on"
-    pending_download.pop(uid, None)
+    close_session(uid)
     task_id, err = insert_task(
         chat_id=call.message.chat.id,
         user_id=uid,
@@ -12233,6 +12524,20 @@ def final_bot_limit_block(user_id: int) -> Optional[str]:
     except Exception as error:
         log.exception("[FINAL LIMIT] %s", error)
         return f"Could not check limits on @{FINAL_BOT_USERNAME}: {error}"
+    return None
+
+
+def validate_final_range(value: str) -> Optional[str]:
+    """Return an error message for a bad final-bot range, or None if it is fine."""
+    text = (value or "all").strip().replace("–", "-")
+    if text.lower() in ("", "all", "full"):
+        return None
+    parts = re.findall(r"\d+", text)
+    if len(parts) != 2:
+        return "Invalid range. Use e.g. 40-60 or 40 60"
+    start, end = int(parts[0]), int(parts[1])
+    if start < 1 or end < start:
+        return "Start must be ≥ 1 and ≤ end."
     return None
 
 
@@ -12369,7 +12674,7 @@ def on_final_handoff_choice(call):
         bot.answer_callback_query(call.id, "Expired")
         return
     if call.data == "xf_no":
-        pending_download.pop(uid, None)
+        close_session(uid)
         bot.answer_callback_query(call.id, "Not queued")
         send_notice(
             chat_id,
@@ -12379,7 +12684,7 @@ def on_final_handoff_choice(call):
         return
     block = final_bot_limit_block(uid)
     if block:
-        pending_download.pop(uid, None)
+        close_session(uid)
         bot.answer_callback_query(call.id, "Limit reached")
         send_notice(chat_id, f"❌ {block}", user_id=uid)
         return
@@ -12438,7 +12743,7 @@ def on_final_handoff_range(call):
         bot.answer_callback_query(call.id)
         return
     # all
-    pending_download.pop(uid, None)
+    close_session(uid)
     tid, err = queue_final_task(
         chat_id=chat_id,
         user_id=uid,
@@ -12533,7 +12838,7 @@ def on_range_choice(call):
             )
         bot.answer_callback_query(call.id)
         return
-    pending_download.pop(uid, None)
+    close_session(uid)
     task_id, err = insert_task(
         chat_id=call.message.chat.id,
         user_id=uid,
@@ -12764,6 +13069,10 @@ def main():
         setup_chapter_db()
     except Exception as e:
         print(f"[CHAPTER DB] setup failed: {e}")
+    try:
+        sync_local_bans_limits_to_shared()
+    except Exception as e:
+        print(f"[SYNC] {e}")
     try:
         load_shared_config()
     except Exception as e:
