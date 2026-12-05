@@ -1314,6 +1314,12 @@ def drain_server_commands() -> int:
                             result = f"set {key}"
                         else:
                             result = "bad_payload"
+                    elif command == "solved":
+                        if captcha_wait:
+                            solved_event.set()
+                            result = "solved_ok"
+                        else:
+                            result = "not_waiting"
                     elif command == "reload_config":
                         load_shared_config()
                         result = "reloaded"
@@ -5781,6 +5787,21 @@ class WtrBrowser:
             pass
         self._keep_one_tab()
 
+        # The page may simply say the source isn't released: not a captcha.
+        try:
+            _page_l = (self.driver.page_source or "").lower()
+            if "this source is not released yet" in re.sub(r"<[^>]+>", " ", _page_l):
+                raise WtrError(
+                    "This novel/chapter is not released yet on WTR-Lab "
+                    "(\"This source is not released yet\"). Try again once "
+                    "WTR-Lab releases it."
+                )
+        except WtrError:
+            raise
+        except Exception as e:
+            if is_dead_session(e):
+                raise DeadBrowser(str(e)) from e
+
         # IP ban: stop hot loop, mark server, do not spam /solved path.
         try:
             body = ""
@@ -6810,6 +6831,16 @@ def is_origin_timeout(status: int, body: Any) -> bool:
     return False
 
 
+NOT_RELEASED_MARK = "not released yet"
+
+
+def body_says_not_released(body: Any) -> bool:
+    try:
+        return NOT_RELEASED_MARK in json.dumps(body, ensure_ascii=False).lower()
+    except Exception:
+        return NOT_RELEASED_MARK in str(body).lower()
+
+
 def describe_api_error(status: int, body: Any) -> str:
     """Short, human-readable server message for an API failure."""
     detail = ""
@@ -6830,6 +6861,9 @@ def is_challenge(status: int, body: Any) -> bool:
 
     # Origin timeout is not a Turnstile challenge — handled with long backoff.
     if is_origin_timeout(status, body):
+        return False
+
+    if body_says_not_released(body):
         return False
 
     # 503 is a temporary origin/nginx blip — not Turnstile. Handled with backoff
@@ -6991,13 +7025,20 @@ class WtrLabClient:
         soup = BeautifulSoup(self.browser.html(), "html.parser")
         next_tag = soup.select_one("script#__NEXT_DATA__")
         # WTR shows a yellow banner on novels whose source is not released yet.
-        not_released = "this source is not released yet" in soup.get_text(" ", strip=True).lower()
+        # Verified in a HAR: the server-rendered novel page carries
+        # <div data-slot="alert" role="alert"><span>This source is not
+        # released yet.</span>…</div>. Match only inside role=alert elements.
+        not_released = any(
+            "this source is not released yet" in el.get_text(" ", strip=True).lower()
+            for el in soup.select('[role="alert"]')
+        )
         not_released_msg = (
             "This novel is not released yet on WTR-Lab (\"This source is not "
             "released yet\"), so its chapters can't be downloaded. Try again "
             "once WTR-Lab releases it."
         )
-        if not_released and (not next_tag or not next_tag.string):
+        if not_released:
+            print(f"[LOAD_NOVEL] {source_url}: page says 'This source is not released yet'")
             raise WtrError(not_released_msg)
         if not next_tag or not next_tag.string:
             # Missing app data is often logout or Cloudflare — wait, don't fail the task.
@@ -7135,12 +7176,6 @@ class WtrLabClient:
 
         if status != 200:
             print(f"[LOAD_NOVEL] chapter list -> {describe_api_error(status, chapter_payload)}")
-        if not_released and (
-            status != 200
-            or not isinstance(chapter_payload, dict)
-            or not (chapter_payload.get("chapters") or [])
-        ):
-            raise WtrError(not_released_msg)
         if is_challenge(status, chapter_payload):
             self.browser.wait_for_manual_access(
                 source_url,
@@ -7292,6 +7327,13 @@ class WtrLabClient:
                     f"Chapter {chapter.order}: {site_msg}"
                 )
 
+            if body_says_not_released(response):
+                raise WtrError(
+                    f"Chapter {chapter.order} is not released yet on WTR-Lab "
+                    "(\"This source is not released yet\"). Try again once "
+                    "WTR-Lab releases it."
+                )
+
             is_503 = status == 503
             if is_origin_timeout(status, response) or is_503:
                 label = "HTTP 503" if is_503 else "522/timeout"
@@ -7329,6 +7371,11 @@ class WtrLabClient:
             )
 
             if blocked:
+                print(
+                    f"[BLOCKED] chapter {chapter.order} -> "
+                    f"{describe_api_error(status, response)} | "
+                    f"keys={list(response.keys())[:12] if isinstance(response, dict) else type(response).__name__}"
+                )
                 self.clear_turnstile(
                     novel,
                     chapter,
@@ -10755,10 +10802,74 @@ def cmd_solved(message):
         return
     global captcha_wait
     if not captcha_wait:
-        reply_notice(
-            message,
-            "ℹ️ Nothing is waiting on a captcha right now.",
-        )
+        # The captcha wait lives in the WORKER process that is crawling (e.g.
+        # s8), not in the coordinator that receives Telegram commands.
+        # Forward /solved to every live server and report who was waiting.
+        sent_to, hits = [], []
+        if USE_SHARED_TASKS:
+            try:
+                conn = shared_db()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT server_id FROM wtrlab_servers "
+                            "WHERE last_seen > NOW() - INTERVAL '3 minutes'"
+                        )
+                        servers = [r[0] for r in cur.fetchall()]
+                finally:
+                    conn.close()
+            except Exception as error:
+                print(f"[SOLVED] server lookup failed: {error}")
+                servers = []
+            ids = {}
+            for sid in servers:
+                if str(sid).lower() == str(SERVER_ID).lower():
+                    continue
+                cid = enqueue_server_command(str(sid), "solved", "", message.from_user.id)
+                if cid:
+                    ids[cid] = str(sid)
+            sent_to = list(ids.values())
+            deadline = time.time() + 15
+            pending = dict(ids)
+            while pending and time.time() < deadline:
+                time.sleep(1.0)
+                try:
+                    conn = shared_db()
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT id, result FROM wtrlab_commands "
+                                "WHERE id = ANY(%s) AND done_at IS NOT NULL",
+                                (list(pending.keys()),),
+                            )
+                            for cid, res in cur.fetchall():
+                                if res == "solved_ok":
+                                    hits.append(pending[cid])
+                                pending.pop(cid, None)
+                    finally:
+                        conn.close()
+                except Exception as error:
+                    print(f"[SOLVED] result poll failed: {error}")
+                    break
+        if hits:
+            reply_notice(
+                message,
+                "✅ /solved sent to server "
+                + ", ".join(sorted(hits))
+                + ". It will recheck and resume if the challenge is gone.",
+            )
+            notify_admin(
+                f"✅ <b>/solved</b> from <code>{message.from_user.id}</code> "
+                f"→ {html.escape(', '.join(sorted(hits)))}."
+            )
+        else:
+            extra = (
+                f" (checked: {', '.join(sorted(sent_to))})" if sent_to else ""
+            )
+            reply_notice(
+                message,
+                "ℹ️ Nothing is waiting on a captcha right now." + extra,
+            )
         return
     ctx = dict(captcha_wait)
     sender = message.from_user.id
