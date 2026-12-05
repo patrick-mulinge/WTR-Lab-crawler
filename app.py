@@ -838,7 +838,7 @@ def user_facing_error(error: BaseException) -> str:
             "WTR-Lab origin timed out (Cloudflare 522 / path blip). "
             "Cached chapters are kept — resend the same link or /continue after a pause."
         )
-    if "__next_data__" in err_text:
+    if "__next_data__" in err_text and "not a cloudflare block" not in err_text:
         return (
             "WTR-Lab returned an empty or blocked page (no page data). "
             "Often means the shared account is logged out or Cloudflare is up — "
@@ -6810,6 +6810,20 @@ def is_origin_timeout(status: int, body: Any) -> bool:
     return False
 
 
+def describe_api_error(status: int, body: Any) -> str:
+    """Short, human-readable server message for an API failure."""
+    detail = ""
+    if isinstance(body, dict):
+        detail = str(
+            body.get("message") or body.get("error") or body.get("msg")
+            or body.get("raw_text") or ""
+        )
+    elif isinstance(body, str):
+        detail = body
+    detail = re.sub(r"\s+", " ", detail).strip()[:200]
+    return f"HTTP {status}" + (f": {detail}" if detail else "")
+
+
 def is_challenge(status: int, body: Any) -> bool:
     if is_chapter_locked(status, body):
         return False
@@ -6821,6 +6835,19 @@ def is_challenge(status: int, body: Any) -> bool:
     # 503 is a temporary origin/nginx blip — not Turnstile. Handled with backoff
     # in download_chapter, same idea as origin timeout but shorter waits.
     if status in (401, 403, 429):
+        # A real Cloudflare block is HTML / raw text, or carries a turnstile
+        # hint. A parsed JSON error with its own plain message came from WTR's
+        # API itself (e.g. "not released yet") and must be reported as-is.
+        if (
+            isinstance(body, dict)
+            and "raw_text" not in body
+            and not body.get("requireTurnstile")
+            and body.get("code") not in (1401, "1401")
+        ):
+            msg = str(body.get("message") or body.get("error") or body.get("msg") or "").strip()
+            low = msg.lower()
+            if msg and "turnstile" not in low and "challenge" not in low:
+                return False
         return True
 
     if isinstance(body, dict):
@@ -6963,6 +6990,15 @@ class WtrLabClient:
 
         soup = BeautifulSoup(self.browser.html(), "html.parser")
         next_tag = soup.select_one("script#__NEXT_DATA__")
+        # WTR shows a yellow banner on novels whose source is not released yet.
+        not_released = "this source is not released yet" in soup.get_text(" ", strip=True).lower()
+        not_released_msg = (
+            "This novel is not released yet on WTR-Lab (\"This source is not "
+            "released yet\"), so its chapters can't be downloaded. Try again "
+            "once WTR-Lab releases it."
+        )
+        if not_released and (not next_tag or not next_tag.string):
+            raise WtrError(not_released_msg)
         if not next_tag or not next_tag.string:
             # Missing app data is often logout or Cloudflare — wait, don't fail the task.
             if self.browser.is_login_page():
@@ -6976,6 +7012,31 @@ class WtrLabClient:
                 self.browser.open(source_url)
                 soup = BeautifulSoup(self.browser.html(), "html.parser")
                 next_tag = soup.select_one("script#__NEXT_DATA__")
+            if not next_tag or not next_tag.string:
+                # A normal novel page (has <h1>) that is neither a challenge nor
+                # a login form is NOT Cloudflare: fail with the real reason.
+                try:
+                    _challenged = self.browser.page_looks_challenged()
+                except DeadBrowser:
+                    raise
+                except Exception:
+                    _challenged = True
+                _h1 = soup.select_one("h1")
+                if not _challenged and _h1 and _h1.get_text(strip=True):
+                    try:
+                        _title = self.browser.driver.title or ""
+                    except Exception:
+                        _title = ""
+                    print(
+                        f"[LOAD_NOVEL] page loaded without __NEXT_DATA__ "
+                        f"(title={_title[:80]!r}, html={len(self.browser.html() or '')} bytes, "
+                        f"url={current_url})"
+                    )
+                    raise WtrError(
+                        "WTR-Lab novel page loaded but has no page data "
+                        "(not a Cloudflare block). The page layout may have "
+                        "changed or the novel is unavailable."
+                    )
             if not next_tag or not next_tag.string:
                 # Classic CF or soft block: wait for VNC/remote solve (sends link).
                 self.browser.wait_for_manual_access(
@@ -7072,6 +7133,14 @@ class WtrLabClient:
             f"https://wtr-lab.com/api/chapters/{novel_id}"
         )
 
+        if status != 200:
+            print(f"[LOAD_NOVEL] chapter list -> {describe_api_error(status, chapter_payload)}")
+        if not_released and (
+            status != 200
+            or not isinstance(chapter_payload, dict)
+            or not (chapter_payload.get("chapters") or [])
+        ):
+            raise WtrError(not_released_msg)
         if is_challenge(status, chapter_payload):
             self.browser.wait_for_manual_access(
                 source_url,
@@ -7085,7 +7154,10 @@ class WtrLabClient:
             )
 
         if status != 200 or not isinstance(chapter_payload, dict):
-            raise WtrError(f"Could not load WTR-Lab chapter list (HTTP {status})")
+            raise WtrError(
+                "Could not load WTR-Lab chapter list ("
+                + describe_api_error(status, chapter_payload) + ")"
+            )
 
         raw_chapters = chapter_payload.get("chapters") or []
         if not raw_chapters:
